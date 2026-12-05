@@ -3,7 +3,8 @@
  *
  * Exposes a typed surface for the operations documented at `/docs`: cluster
  * inventory, model deployment and lifecycle, instance logs, readiness waits,
- * inference acceptance, usage accounting, and a generic endpoint caller.
+ * inference acceptance, usage accounting, benchmark runs, and a generic
+ * endpoint caller.
  *
  * State lives under `$DSH_HOME/gpustack` (site.json, encrypted credentials,
  * audit.log). The API key never enters a tool argument, a tool result, or the
@@ -26,7 +27,9 @@ import { registerLogsTool } from './lib/tools/logs.js'
 import { registerWaitTool } from './lib/tools/wait-model.js'
 import { registerChatTool } from './lib/tools/chat.js'
 import { registerUsageTool } from './lib/tools/usage.js'
+import { registerBenchmarkTool } from './lib/tools/benchmark.js'
 import { registerRequestTool } from './lib/tools/raw.js'
+import { registerDomains } from './lib/tools/domains.js'
 import { registerUiRoute } from './lib/ui-api.js'
 
 export const name = 'gpustack'
@@ -82,7 +85,15 @@ export function apply(ctx, rawConfig) {
   registerWaitTool(ctx, deps)
   registerChatTool(ctx, deps)
   registerUsageTool(ctx, deps)
+  registerBenchmarkTool(ctx, deps)
   registerRequestTool(ctx, deps)
+
+  // Capability-domain tools (one tool per domain, `action` enum inside). Large
+  // or uncommon domains (GPU instances, cloud credentials, platform misc) stay
+  // disabled by default to keep the tool catalogue small; enable them in the
+  // plugin config under `tools`.
+  const domains = registerDomains(ctx, deps, runtime.config.tools)
+  debug(`domain tools: ${domains.join(', ')}`)
 
   // Loopback-only settings API used by the Web settings page and the plugin
   // row's configure page. It writes site.json / the credential store only;

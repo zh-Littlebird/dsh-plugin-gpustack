@@ -18,6 +18,11 @@ function sendText(res, status, text) {
   res.end(text)
 }
 
+function sendBinary(res, status, buffer, contentType) {
+  res.writeHead(status, { 'content-type': contentType, 'content-length': buffer.length })
+  res.end(buffer)
+}
+
 const MODEL = {
   id: 12,
   name: 'qwen3-demo',
@@ -130,6 +135,53 @@ const GPUS = [
   },
 ]
 
+const BENCHMARK = {
+  id: 7,
+  name: 'bench-demo',
+  description: 'demo run',
+  profile: 'Custom',
+  dataset_name: 'Random',
+  dataset_input_tokens: 1024,
+  dataset_output_tokens: 256,
+  dataset_seed: 42,
+  cluster_id: 1,
+  target_mode: 'model_instance',
+  model_id: 12,
+  model_name: 'qwen3-demo',
+  model_instance_name: 'qwen3-demo-abc12',
+  request_rate: 10,
+  total_requests: null,
+  max_seconds: 600,
+  load_type: 'concurrency',
+  stages: [{ max_requests: 8, max_seconds: 600, rate: 1 }],
+  state: 'running',
+  state_message: null,
+  progress: 0.5,
+  pid: 1234,
+  requests_per_second_mean: 4.2,
+  time_to_first_token_mean: 120,
+  time_per_output_token_mean: 18.5,
+  request_latency_mean: 900,
+  request_total: 8,
+  request_successful: 8,
+  request_errored: 0,
+  worker_id: 2,
+  created_at: '2026-11-06T01:00:00Z',
+  updated_at: '2026-11-06T01:05:00Z',
+}
+
+const BENCHMARK_RESULT = {
+  input_tokens: 1024,
+  rate: 1,
+  sequence: 1,
+  strategy_type: 'concurrency',
+  requests_per_second_mean: 4.2,
+  time_to_first_token_mean: 120,
+  time_per_output_token_mean: 18.5,
+  request_latency_mean: 900,
+  request_errored: 0,
+}
+
 function pagination(total, page = 1, perPage = 100) {
   return { page, perPage, total, totalPage: Math.max(1, Math.ceil(total / perPage)) }
 }
@@ -238,6 +290,73 @@ export async function startMock() {
       send(res, 200, {})
       return
     }
+    if (path === '/v2/benchmark-profiles/default-config') {
+      send(res, 200, {
+        profile: 'Custom',
+        dataset_name: 'Random',
+        dataset_input_tokens: 1024,
+        dataset_output_tokens: 256,
+        load_type: 'concurrency',
+      })
+      return
+    }
+    if (path === '/v2/benchmarks' && req.method === 'GET') {
+      const state = url.searchParams.get('state')
+      const items = state === null || state === BENCHMARK.state ? [BENCHMARK] : []
+      send(res, 200, { items, pagination: pagination(items.length) })
+      return
+    }
+    if (path === '/v2/benchmarks' && req.method === 'POST') {
+      if (typeof body?.name !== 'string' || body.name.length === 0) {
+        send(res, 422, { code: 422, reason: 'Unprocessable Entity', message: 'name is required' })
+        return
+      }
+      send(res, 200, {
+        ...BENCHMARK,
+        id: 8,
+        name: body.name,
+        target_mode: body.target_mode ?? 'model_instance',
+        model_id: body.model_id ?? 12,
+        load_type: body.load_type ?? 'concurrency',
+        request_rate: body.request_rate ?? 10,
+        dataset_input_tokens: body.dataset_input_tokens ?? 1024,
+        dataset_output_tokens: body.dataset_output_tokens ?? 256,
+        stages: body.stages ?? BENCHMARK.stages,
+        state: 'pending',
+        progress: 0,
+        requests_per_second_mean: null,
+        time_to_first_token_mean: null,
+        time_per_output_token_mean: null,
+        request_latency_mean: null,
+        request_total: null,
+        request_successful: null,
+      })
+      return
+    }
+    if (path === '/v2/benchmarks/7' && req.method === 'GET') {
+      send(res, 200, BENCHMARK)
+      return
+    }
+    if (path === '/v2/benchmarks/7/results' && req.method === 'GET') {
+      send(res, 200, { items: [BENCHMARK_RESULT], pagination: pagination(1) })
+      return
+    }
+    if (path === '/v2/benchmarks/7/logs' && req.method === 'GET') {
+      sendText(res, 200, 'benchmark starting\nsending 8 requests\nbenchmark finished\n')
+      return
+    }
+    if (path === '/v2/benchmarks/7/state' && req.method === 'PATCH') {
+      send(res, 200, { ...BENCHMARK, state: body?.state ?? 'stopped', progress: 1 })
+      return
+    }
+    if (path === '/v2/benchmarks/99' || path === '/v2/benchmarks/99/results' || path === '/v2/benchmarks/99/logs') {
+      send(res, 404, { code: 404, reason: 'Not Found', message: 'benchmark not found' })
+      return
+    }
+    if (path === '/v2/benchmarks/7' && req.method === 'DELETE') {
+      send(res, 200, {})
+      return
+    }
     if (path === '/v2/models/12/instances') {
       send(res, 200, { items: [INSTANCE], pagination: pagination(1) })
       return
@@ -340,6 +459,143 @@ export async function startMock() {
         choices: [{ index: 0, message: { role: 'assistant', content: 'pong' }, finish_reason: 'stop' }],
         usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
       })
+      return
+    }
+
+    // --- capability-domain fixtures ------------------------------------------
+    if (path === '/v2/model-routes' && req.method === 'GET') {
+      send(res, 200, {
+        items: [
+          {
+            id: 1,
+            name: 'qwen3-route',
+            description: 'demo route',
+            access_policy: 'authed',
+            targets: [{ model_id: 12, weight: 100 }],
+          },
+        ],
+        pagination: pagination(1),
+      })
+      return
+    }
+    if (path === '/v2/model-routes' && req.method === 'POST') {
+      if (typeof body?.name !== 'string' || body.name.length === 0) {
+        send(res, 422, { code: 422, reason: 'Unprocessable Entity', message: 'name is required' })
+        return
+      }
+      send(res, 200, { id: 2, name: body.name, targets: [], access_policy: 'authed' })
+      return
+    }
+    if (path === '/v2/model-routes/1' && req.method === 'GET') {
+      send(res, 200, { id: 1, name: 'qwen3-route', targets: [{ id: 5, model_id: 12 }] })
+      return
+    }
+    if (path === '/v2/model-routes/1' && req.method === 'DELETE') {
+      send(res, 200, {})
+      return
+    }
+    if (path === '/v2/inference-backends/list') {
+      send(res, 200, {
+        items: [
+          {
+            name: 'vllm',
+            version_configs: { '0.10.2': { image: 'gpustack/vllm:0.10.2' }, '0.9.0': {} },
+          },
+        ],
+        pagination: pagination(1),
+      })
+      return
+    }
+    if (path === '/v2/models/12/revisions') {
+      send(res, 200, {
+        items: [
+          { id: 1, revision: 2, created_at: '2026-11-06T02:00:00Z', replicas: 1 },
+          { id: 2, revision: 1, created_at: '2026-11-01T10:00:00Z', replicas: 1 },
+        ],
+        pagination: pagination(2),
+      })
+      return
+    }
+    if (path === '/v2/cache-services/3/logs') {
+      sendText(res, 200, 'cache service starting\nready on 6379\n')
+      return
+    }
+    if (path === '/v2/cache-service-instances/52' && req.method === 'GET') {
+      send(res, 200, {
+        id: 52,
+        name: 'cache-demo-master-abc12',
+        cache_service_id: 3,
+        component: 'master',
+        state: 'running',
+        worker_id: 12,
+        cluster_id: 1,
+      })
+      return
+    }
+    if (path === '/v2/cache-services/3/instances/52/logs') {
+      sendText(res, 200, 'cache instance starting\nlistening on 6379\n')
+      return
+    }
+    if (path === '/v2/cache-services/3/instances/52' && req.method === 'DELETE') {
+      send(res, 200, { id: 52, deleted: true })
+      return
+    }
+    if (path === '/v2/cloud-credentials/1/provider-proxy/v1/models') {
+      send(res, 200, { object: 'list', data: [] })
+      return
+    }
+    if (path === '/v2/model-instances/34/logs/download') {
+      sendBinary(res, 200, Buffer.from('PK\u0003\u0004fakezipbytes'), 'application/zip')
+      return
+    }
+    if (path === '/v2/usage/resource/breakdown' && req.method === 'POST') {
+      send(res, 200, {
+        summary: { total_tokens: 10, api_requests: 1 },
+        items: [{ resource: 'gpu', count: 2, total_tokens: 10 }],
+        pagination: pagination(1),
+      })
+      return
+    }
+    if (path === '/v2/clusters/1/dashboard') {
+      res.writeHead(302, { location: 'http://grafana.example/d/cluster?var-cluster=1' })
+      res.end()
+      return
+    }
+    if (path === '/v2/models/12/dashboard') {
+      res.writeHead(302, { location: 'http://grafana.example/d/model?var-model=qwen3-demo' })
+      res.end()
+      return
+    }
+    if (path === '/v2/benchmarks/7/dashboard') {
+      send(res, 200, { benchmark_id: 7, series: [{ t: 0, rps: 4.2 }] })
+      return
+    }
+    if (path === '/v2/model-files' && req.method === 'GET') {
+      send(res, 200, {
+        items: [{ id: 9, name: 'qwen3-demo.gguf', path: '/data/models/qwen3-demo.gguf', state: 'ready' }],
+        pagination: pagination(1),
+      })
+      return
+    }
+    if (path === '/v2/benchmarks/7' && req.method === 'PUT') {
+      send(res, 200, { ...BENCHMARK, ...body, id: 7 })
+      return
+    }
+    if (path === '/v1/embeddings' && req.method === 'POST') {
+      send(res, 200, { object: 'list', data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }], usage: { total_tokens: 3 } })
+      return
+    }
+    if (path === '/v1/audio/transcriptions' && req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] ?? '')
+      if (!contentType.startsWith('multipart/form-data')) {
+        send(res, 422, { code: 422, reason: 'Unprocessable Entity', message: 'multipart required' })
+        return
+      }
+      send(res, 200, { text: 'hello from multipart', language: 'en' })
+      return
+    }
+    if (path === '/v1/audio/speech' && req.method === 'POST') {
+      sendBinary(res, 200, Buffer.from('ID3fakeaudiobytes'), 'audio/mpeg')
       return
     }
 

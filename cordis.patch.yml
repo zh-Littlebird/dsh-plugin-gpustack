@@ -16,5 +16,17 @@
           delete: true
           raw: true
           inference: true
+          benchmark: true
+        tools:
+          instances: true
+          backends: true
+          routes: true
+          providers: true
+          cache: true
+          cluster: true
+          access: true
+          gpuInstances: false
+          cloud: false
+          admin: false
         audit: true
         debug: false

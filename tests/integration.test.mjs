@@ -42,6 +42,18 @@ const restricted = mountPlugin({
   audit: false,
 })
 
+// A third mount whose benchmark category is closed while inference stays open.
+const noBenchDir = join(tmpdir(), `dsh-gpustack-nobench-${process.pid}-${Date.now()}`)
+const noBenchSite = new SiteStore({ dir: noBenchDir })
+await noBenchSite.write({ baseUrl: mock.baseUrl, permissions: { benchmark: false } })
+const noBench = mountPlugin({
+  baseUrl: '',
+  apiKeyEnv: 'GPUSTACK_TEST_KEY',
+  secretsBackend: 'env',
+  dataDir: noBenchDir,
+  audit: false,
+})
+
 try {
   // --- connectivity self-check ----------------------------------------------
   const test = await call(tools, 'gpustack_test', {})
@@ -108,9 +120,14 @@ try {
   assert.notEqual(deployed.hint, null)
   const createRequest = mock.requests.filter((entry) => entry.method === 'POST' && entry.path === '/v2/models').at(-1)
   assert.equal(createRequest.body.huggingface_repo_id, 'Qwen/Qwen3-27B')
-  assert.deepEqual(createRequest.body.backend_parameters, ['--max-model-len', '32768'])
+  assert.deepEqual(createRequest.body.backend_parameters, ['--max-model-len 32768'])
+  assert.deepEqual(deployed.backendParameters, ['--max-model-len 32768'])
+  assert.match(deployed.parameterNote ?? '', /合并/)
   assert.deepEqual(createRequest.body.env, { VLLM_USE_V1: '1' })
   assert.equal(createRequest.body.replicas, 2)
+  const deployedText = render(tools, 'gpustack_deploy_model', {}, deployed)
+  assert.match(deployedText, /提交参数（1 条，每行一项）/)
+  assert.match(deployedText, /--max-model-len 32768/)
 
   await expectCode(
     call(tools, 'gpustack_deploy_model', { name: 'bad', source: 'huggingface' }),
@@ -137,6 +154,9 @@ try {
   })
   assert.ok(engineChange.changed.includes('backend_parameters'))
   assert.match(engineChange.hint ?? '', /restart/)
+  const parameterPut = mock.requests.filter((entry) => entry.method === 'PUT' && entry.path === '/v2/models/12').at(-1)
+  assert.deepEqual(parameterPut.body.backend_parameters, ['--max-model-len 16384'])
+  assert.deepEqual(engineChange.backendParameters, ['--max-model-len 16384'])
 
   // --- restart / rollback / delete ------------------------------------------
   const restarted = await call(tools, 'gpustack_model_action', { modelId: 12, action: 'restart' })
@@ -226,6 +246,84 @@ try {
   assert.equal(missing.status, 404)
   assert.match(missing.error.hint ?? '', /重新列出/)
 
+  // --- benchmarks -----------------------------------------------------------
+  const benchList = await call(tools, 'gpustack_benchmark', {})
+  assert.equal(benchList.mode, 'list')
+  assert.equal(benchList.benchmarks.length, 1)
+  assert.equal(benchList.benchmarks[0].state, 'running')
+  assert.equal(benchList.benchmarks[0].ttftMeanMs, 120)
+  assert.equal(benchList.benchmarks[0].rpsMean, 4.2)
+  assert.match(benchList.hint ?? '', /未结束/)
+
+  await expectCode(
+    call(tools, 'gpustack_benchmark', {
+      action: 'create',
+      name: 'bench-new',
+      modelId: 12,
+    }),
+    'CONFIRM_REQUIRED',
+  )
+  const benchCreated = await call(tools, 'gpustack_benchmark', {
+    action: 'create',
+    name: 'bench-new',
+    modelId: 12,
+    datasetInputTokens: 1024,
+    datasetOutputTokens: 256,
+    loadType: 'concurrency',
+    requestRate: 1,
+    maxRequests: 8,
+    maxSeconds: 600,
+    confirm: true,
+  })
+  assert.equal(benchCreated.benchmarks[0].id, 8)
+  assert.equal(benchCreated.benchmarks[0].state, 'pending')
+  const benchRequest = mock.requests.filter((entry) => entry.method === 'POST' && entry.path === '/v2/benchmarks').at(-1)
+  assert.equal(benchRequest.body.name, 'bench-new')
+  assert.equal(benchRequest.body.model_id, 12)
+  assert.equal(benchRequest.body.target_mode, 'model_instance')
+  assert.equal(benchRequest.body.dataset_input_tokens, 1024)
+  assert.deepEqual(benchRequest.body.stages, [{ rate: 1, max_requests: 8, max_seconds: 600 }])
+  assert.match(benchCreated.hint ?? '', /action=get/)
+
+  const benchDetail = await call(tools, 'gpustack_benchmark', { action: 'get', benchmarkId: 7 })
+  assert.equal(benchDetail.detail.modelInstanceName, 'qwen3-demo-abc12')
+  assert.equal(benchDetail.detail.metrics.ttftMean, 120)
+  assert.equal(benchDetail.detail.snapshot, undefined, 'snapshot must be trimmed away')
+  assert.match(benchDetail.hint ?? '', /尚未结束/)
+  assert.match(render(tools, 'gpustack_benchmark', {}, benchDetail), /压测 #7/)
+
+  const benchMetrics = await call(tools, 'gpustack_benchmark', { action: 'metrics', benchmarkId: 7 })
+  assert.equal(benchMetrics.detail, null)
+  assert.equal(benchMetrics.metrics.requestSuccessful, 8)
+
+  const benchResults = await call(tools, 'gpustack_benchmark', { action: 'results', benchmarkId: 7 })
+  assert.equal(benchResults.results.length, 1)
+  assert.equal(benchResults.results[0].time_to_first_token_mean, 120)
+  assert.match(render(tools, 'gpustack_benchmark', {}, benchResults), /TTFT=120ms/)
+
+  const benchLogs = await call(tools, 'gpustack_benchmark', { action: 'logs', benchmarkId: 7 })
+  assert.match(benchLogs.logs, /benchmark starting/)
+  assert.equal(benchLogs.logsTruncated, false)
+
+  const benchProfiles = await call(tools, 'gpustack_benchmark', { action: 'profiles' })
+  assert.equal(benchProfiles.profiles.profile, 'Custom')
+
+  const benchStopped = await call(tools, 'gpustack_benchmark', { action: 'stop', benchmarkId: 7 })
+  assert.equal(benchStopped.benchmarks[0].state, 'stopped')
+
+  await expectCode(
+    call(tools, 'gpustack_benchmark', { action: 'delete', benchmarkId: 7 }),
+    'CONFIRM_REQUIRED',
+  )
+  const benchDeleted = await call(tools, 'gpustack_benchmark', { action: 'delete', benchmarkId: 7, confirm: true })
+  assert.equal(benchDeleted.deleted, true)
+  await expectCode(call(tools, 'gpustack_benchmark', { action: 'get', benchmarkId: 99 }), 'HTTP_404')
+  await expectCode(call(tools, 'gpustack_benchmark', { action: 'get', benchmarkId: 0 }), 'INVALID_ARGS')
+  await expectCode(
+    call(tools, 'gpustack_benchmark', { action: 'create', name: 'x', targetMode: 'route', confirm: true }),
+    'INVALID_ARGS',
+  )
+
   // --- per-category permissions ---------------------------------------------
   const deniedDeploy = await expectCode(
     call(restricted.tools, 'gpustack_deploy_model', {
@@ -260,6 +358,22 @@ try {
     confirm: true,
   })
   assert.equal(rawPost.ok, true, 'raw writes stay allowed while only delete is closed')
+  await expectCode(
+    call(restricted.tools, 'gpustack_benchmark', { action: 'delete', benchmarkId: 7, confirm: true }),
+    'PERMISSION_DENIED',
+  )
+  const deniedBench = await expectCode(
+    call(noBench.tools, 'gpustack_benchmark', {
+      action: 'create',
+      name: 'denied-bench',
+      modelId: 12,
+      confirm: true,
+    }),
+    'PERMISSION_DENIED',
+  )
+  assert.match(deniedBench.message, /基准测试/)
+  const benchListStillReadable = await call(noBench.tools, 'gpustack_benchmark', {})
+  assert.equal(benchListStillReadable.mode, 'list')
 
   // --- bad credential -------------------------------------------------------
   const badTest = await call(bad.tools, 'gpustack_test', {})

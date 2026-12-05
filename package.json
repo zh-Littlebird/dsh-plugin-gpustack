@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-gpustack",
-  "version": "1.0.0",
-  "description": "GPUStack v2 集群工具：模型部署与生命周期、Worker/GPU 盘点、实例日志、推理验收、用量统计与通用 API 调用；API Key 留在模型之外。",
+  "version": "1.2.2",
+  "description": "GPUStack v2 集群工具：模型部署与生命周期、路由/缓存/后端/用户、Worker/GPU 盘点、实例日志、推理验收、用量统计、基准测试与通用 API 调用；API Key 留在模型之外。",
   "type": "module",
   "main": "index.js",
   "exports": {

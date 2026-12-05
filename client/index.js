@@ -50,6 +50,16 @@ window.__ModuleLoader__.load({
         scopeRawHint: 'POST/PUT/PATCH via gpustack_request.',
         scopeInference: 'Inference calls',
         scopeInferenceHint: 'Real /v1 requests via gpustack_chat; consumes GPU time.',
+        scopeBenchmark: 'Benchmark runs',
+        scopeBenchmarkHint: 'Create or stop benchmark runs (gpustack_benchmark).',
+        benchmarksTitle: 'Benchmark runs',
+        benchmarksHint:
+          'Send synthetic load to a model instance and read TTFT/TPOT/RPS. A run occupies GPU time and affects live traffic — start small and stop it when done.',
+        benchmarksEmpty: 'No benchmark runs yet.',
+        benchmarkStop: 'Stop',
+        benchmarkRefresh: 'Refresh',
+        benchmarkDelete: 'Delete',
+        benchmarkConfirmDelete: 'Delete this benchmark run together with its results and logs?',
         timeout: 'Request timeout (ms)',
         organization: 'Organization id (optional)',
         save: 'Save',
@@ -100,6 +110,16 @@ window.__ModuleLoader__.load({
         scopeRawHint: 'gpustack_request 的 POST/PUT/PATCH。',
         scopeInference: '推理调用',
         scopeInferenceHint: '通过 gpustack_chat 发真实 /v1 请求（占用 GPU）。',
+        scopeBenchmark: '基准测试',
+        scopeBenchmarkHint: '发起或停止压测（gpustack_benchmark）。',
+        benchmarksTitle: '基准测试',
+        benchmarksHint:
+          '对模型实例加压，查看 TTFT/TPOT/RPS。压测会占用 GPU 并影响线上流量：先小规模验证，结束后及时停止。',
+        benchmarksEmpty: '还没有压测记录。',
+        benchmarkStop: '停止',
+        benchmarkRefresh: '刷新',
+        benchmarkDelete: '删除',
+        benchmarkConfirmDelete: '删除该压测及其结果与日志？',
         timeout: '请求超时（毫秒）',
         organization: '组织 ID（可选）',
         save: '保存',
@@ -203,7 +223,10 @@ window.__ModuleLoader__.load({
       { key: 'delete', label: 'scopeDelete', hint: 'scopeDeleteHint', write: true },
       { key: 'raw', label: 'scopeRaw', hint: 'scopeRawHint', write: true },
       { key: 'inference', label: 'scopeInference', hint: 'scopeInferenceHint', write: false },
+      { key: 'benchmark', label: 'scopeBenchmark', hint: 'scopeBenchmarkHint', write: true },
     ]
+
+    const RUNNING_STATES = new Set(['pending', 'queued', 'running'])
 
     function textOf(status) {
       if (status === 'ok') return color.success
@@ -319,6 +342,154 @@ window.__ModuleLoader__.load({
 
     function Field(props) {
       return h('div', { style: styles.field }, h('label', { style: styles.label }, props.label), props.children)
+    }
+
+    function metricText(row) {
+      const parts = []
+      if (typeof row.ttftMeanMs === 'number') parts.push(`TTFT ${Math.round(row.ttftMeanMs)}ms`)
+      if (typeof row.tpotMeanMs === 'number') parts.push(`TPOT ${row.tpotMeanMs.toFixed(1)}ms`)
+      if (typeof row.rpsMean === 'number') parts.push(`RPS ${row.rpsMean.toFixed(2)}`)
+      if (typeof row.requestTotal === 'number') parts.push(`${row.requestSuccessful ?? '?'}/${row.requestTotal}`)
+      return parts.join(' · ')
+    }
+
+    function BenchmarkPanel(props) {
+      const { t, view } = props
+      const [rows, setRows] = useState([])
+      const [permissions, setPermissions] = useState(null)
+      const [hint, setHint] = useState(null)
+      const [notice, setNotice] = useState(null)
+      const [busy, setBusy] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          const panelResponse = await window.fetch(`${API}/benchmarks`, { headers: { accept: 'application/json' } })
+          const panelBody = await panelResponse.json()
+          if (!panelResponse.ok) throw new Error(panelBody?.error?.message ?? `HTTP ${panelResponse.status}`)
+          setRows(Array.isArray(panelBody.benchmarks) ? panelBody.benchmarks : [])
+          setPermissions(panelBody.permissions ?? null)
+          setHint(typeof panelBody.hint === 'string' ? panelBody.hint : null)
+        } catch (error) {
+          setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+        }
+      }, [])
+
+      useEffect(() => {
+        void load()
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [])
+
+      const write = useCallback(async (method, path, body) => {
+        const response = await window.fetch(`${API}${path}`, {
+          method,
+          headers: {
+            accept: 'application/json',
+            'content-type': 'application/json',
+            'x-gpustack-ui': '1',
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        })
+        const payload = await response.json()
+        if (!response.ok) throw new Error(payload?.error?.message ?? `HTTP ${response.status}`)
+        return payload
+      }, [])
+
+      const onStop = useCallback(
+        async (id) => {
+          setBusy(`stop-${id}`)
+          setNotice(null)
+          try {
+            await write('POST', `/benchmarks/${id}/stop`)
+            setNotice({ kind: 'ok', text: `${t('benchmarkStop')} #${id}` })
+            await load()
+          } catch (error) {
+            setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+          } finally {
+            setBusy('')
+          }
+        },
+        [load, t, write],
+      )
+
+      const onDelete = useCallback(
+        async (id) => {
+          if (typeof window.confirm === 'function' && !window.confirm(t('benchmarkConfirmDelete'))) return
+          setBusy(`delete-${id}`)
+          setNotice(null)
+          try {
+            await write('DELETE', `/benchmarks/${id}`)
+            setNotice({ kind: 'ok', text: `${t('benchmarkDelete')} #${id}` })
+            await load()
+          } catch (error) {
+            setNotice({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
+          } finally {
+            setBusy('')
+          }
+        },
+        [load, t, write],
+      )
+
+      if (view === 'summary') return null
+
+      const canWrite = permissions === null || (permissions.allowWrites !== false && permissions.benchmark !== false)
+      const canDelete = permissions === null || (permissions.allowWrites !== false && permissions.delete !== false)
+
+      return h(
+        'div',
+        { style: styles.card },
+        h(
+          'div',
+          { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 } },
+          h('div', { style: { fontSize: 13, fontWeight: 600 } }, t('benchmarksTitle')),
+          h('button', { style: styles.button, disabled: busy !== '', onClick: load }, t('benchmarkRefresh')),
+        ),
+        h('div', { style: { ...styles.status, color: color.muted } }, t('benchmarksHint')),
+        !canWrite ? h('div', { style: { ...styles.status, color: color.warn } }, `${t('scopeBenchmark')}：off`) : null,
+        hint !== null ? h('div', { style: { ...styles.status, color: color.muted } }, hint) : null,
+        notice !== null
+          ? h('div', { style: { ...styles.status, color: notice.kind === 'ok' ? color.success : color.error } }, notice.text)
+          : null,
+        rows.length === 0
+          ? h('div', { style: { ...styles.status, color: color.muted } }, t('benchmarksEmpty'))
+          : h(
+              'div',
+              { style: { display: 'grid', gap: 8 } },
+              rows.map((row) =>
+                h(
+                  'div',
+                  {
+                    key: row.id,
+                    style: {
+                      display: 'grid',
+                      gap: 4,
+                      padding: '8px 10px',
+                      border: `1px solid ${color.border}`,
+                      borderRadius: 8,
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                    h('span', { style: { fontWeight: 600 } }, `#${row.id} ${row.name ?? ''}`),
+                    h('span', { style: { color: color.muted, fontSize: 12 } }, row.state ?? '?'),
+                    typeof row.progress === 'number'
+                      ? h('span', { style: { color: color.muted, fontSize: 12 } }, `${Math.round(row.progress * (row.progress <= 1 ? 100 : 1))}%`)
+                      : null,
+                    h('span', { style: { flex: '1 1 auto' } }),
+                    RUNNING_STATES.has(row.state)
+                      ? h('button', { style: styles.button, disabled: busy !== '' || !canWrite, onClick: () => onStop(row.id) }, t('benchmarkStop'))
+                      : null,
+                    h('button', { style: styles.danger, disabled: busy !== '' || !canDelete, onClick: () => onDelete(row.id) }, t('benchmarkDelete')),
+                  ),
+                  h(
+                    'div',
+                    { style: { fontSize: 12, color: color.muted } },
+                    `${row.modelInstanceName ?? row.modelName ?? row.targetMode ?? '?'} · ${row.loadType ?? '?'} · rate ${row.requestRate ?? '?'} · ${metricText(row)}`,
+                  ),
+                ),
+              ),
+            ),
+      )
     }
 
     function SettingsPage(props) {
@@ -574,6 +745,7 @@ window.__ModuleLoader__.load({
               h('span', { style: { color: color.muted } }, state.hint ?? '—'),
             )
           : null,
+        h(BenchmarkPanel, { t, view }),
       )
     }
 

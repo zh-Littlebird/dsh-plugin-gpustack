@@ -122,6 +122,40 @@ try {
   assert.equal(tested.body.management.status, 'ok')
   assert.equal(tested.body.inference.modelCount, 1)
 
+  // --- benchmark panel ------------------------------------------------------
+  // Re-open write operations (the earlier steps closed the master switch).
+  const reopened = await call('POST', '/gpustack-ui/config', {
+    header: true,
+    body: { allowWrites: true, permissions: { delete: true } },
+  })
+  assert.equal(reopened.status, 200)
+
+  const panel = await call('GET', '/gpustack-ui/benchmarks')
+  assert.equal(panel.status, 200)
+  assert.equal(panel.body.ok, true)
+  assert.equal(panel.body.benchmarks.length, 1)
+  assert.equal(panel.body.benchmarks[0].id, 7)
+  assert.equal(panel.body.permissions.benchmark, true)
+  assert.equal(panel.body.permissions.delete, true)
+
+  // The page is read-only: starting a run is the model's job.
+  const pageCreate = await call('POST', '/gpustack-ui/benchmarks', {
+    header: true,
+    body: { name: 'from-page', modelId: 12 },
+  })
+  assert.equal(pageCreate.status, 405)
+
+  const stopped = await call('POST', '/gpustack-ui/benchmarks/7/stop', { header: true })
+  assert.equal(stopped.status, 200)
+  assert.equal(stopped.body.benchmark.state, 'stopped')
+
+  const removed = await call('DELETE', '/gpustack-ui/benchmarks/7', { header: true })
+  assert.equal(removed.status, 200)
+  assert.equal(removed.body.deleted, true)
+
+  const noHeaderStop = await call('POST', '/gpustack-ui/benchmarks/7/stop')
+  assert.equal(noHeaderStop.status, 403)
+
   // Clearing the key leaves the address in place.
   const cleared = await call('DELETE', '/gpustack-ui/api-key', { header: true })
   assert.equal(cleared.status, 200)

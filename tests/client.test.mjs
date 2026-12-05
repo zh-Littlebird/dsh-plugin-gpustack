@@ -35,14 +35,16 @@ const plugin = spec.factory((name) => {
 assert.deepEqual([...plugin.inject], ['slots', 'locale'])
 
 const locales = []
+const dicts = {}
 const ctx = {
   effect(fn) {
     const dispose = fn()
     return typeof dispose === 'function' ? dispose : () => {}
   },
   locale: {
-    register(ns, locale) {
+    register(ns, locale, dict) {
       locales.push(`${ns}:${locale}`)
+      dicts[`${ns}:${locale}`] = dict
       return () => {}
     },
     bind: () => (key) => key,
@@ -61,6 +63,12 @@ plugin.apply(ctx)
 
 assert.ok(locales.includes('gpustack:en'), 'english dictionary registered')
 assert.ok(locales.includes('gpustack:zh'), 'chinese dictionary registered')
+assert.ok(dicts['gpustack:en'].benchmarksTitle, 'benchmark panel title localized')
+assert.ok(dicts['gpustack:zh'].scopeBenchmark, 'benchmark permission row localized')
+// The page is read-only for benchmarks: the create form was removed on purpose.
+for (const key of ['benchmarkCreate', 'benchmarkModel', 'benchmarkName', 'benchmarkInputTokens']) {
+  assert.equal(Object.hasOwn(dicts['gpustack:en'], key), false, `create form key removed: ${key}`)
+}
 const section = registered.find((entry) => entry.name === 'settings.section')
 assert.ok(section, 'settings.section registration')
 assert.equal(section.id, 'gpustack')
