@@ -36,6 +36,14 @@ window.__ModuleLoader__.load({
         saveKey: 'Save key',
         clearKey: 'Clear',
         allowWrites: 'Allow write operations (master switch)',
+        scopeTitle: 'What may the AI do?',
+        scopeReadonly: 'Read-only',
+        scopeReadonlyHint: 'Look only: no writes, no inference, no provider tests, no benchmarks.',
+        scopeDaily: 'Daily (recommended)',
+        scopeDailyHint: 'Normal queries and updates/restarts/inference/benchmarks are allowed; deletes and plaintext-key reads are blocked. Changing the gateway address is always blocked.',
+        scopeOpen: 'Fully open',
+        scopeOpenHint: 'All registered operations, including deletes. The gateway address still cannot be changed by the AI.',
+        scopeAdvanced: 'Advanced permissions (optional, legacy)',
         permissionsTitle: 'Operation permissions',
         masterOff: 'Master switch is off: every write operation is rejected.',
         scopeDeploy: 'Deploy models',
@@ -54,7 +62,7 @@ window.__ModuleLoader__.load({
         scopeBenchmarkHint: 'Create or stop benchmark runs (gpustack_benchmark).',
         benchmarksTitle: 'Benchmark runs',
         benchmarksHint:
-          'Send synthetic load to a model instance and read TTFT/TPOT/RPS. A run occupies GPU time and affects live traffic — start small and stop it when done.',
+          'Send synthetic load to a model instance and read validity/completion, TTFT, decode inter-token/chunk ITL and throughput. A run occupies GPU time and affects live traffic — start small and stop it when done.',
         benchmarksEmpty: 'No benchmark runs yet.',
         benchmarkStop: 'Stop',
         benchmarkRefresh: 'Refresh',
@@ -96,6 +104,14 @@ window.__ModuleLoader__.load({
         saveKey: '保存密钥',
         clearKey: '清除',
         allowWrites: '允许写操作（总开关）',
+        scopeTitle: 'AI 可以做什么？',
+        scopeReadonly: '只读',
+        scopeReadonlyHint: '只看，不改；也不推理、不测试、不压测。',
+        scopeDaily: '日常（推荐）',
+        scopeDailyHint: '查询和改配置/重启/推理/压测可按手册进行；禁止删除类和读取明文密钥；修改网关地址始终禁止。',
+        scopeOpen: '完全开放',
+        scopeOpenHint: '允许所有已登记操作，包括删除；仍不可修改网关地址。',
+        scopeAdvanced: '高级权限（可选，兼容旧设置）',
         permissionsTitle: '操作权限',
         masterOff: '总开关关闭时，所有写操作都会被拒绝。',
         scopeDeploy: '部署模型',
@@ -114,7 +130,7 @@ window.__ModuleLoader__.load({
         scopeBenchmarkHint: '发起或停止压测（gpustack_benchmark）。',
         benchmarksTitle: '基准测试',
         benchmarksHint:
-          '对模型实例加压，查看 TTFT/TPOT/RPS。压测会占用 GPU 并影响线上流量：先小规模验证，结束后及时停止。',
+          '对模型实例加压，先看有效性与完成率，再看 TTFT、decode inter-token、chunk ITL 与吞吐。压测会占用 GPU 并影响线上流量：先小规模验证，结束后及时停止。',
         benchmarksEmpty: '还没有压测记录。',
         benchmarkStop: '停止',
         benchmarkRefresh: '刷新',
@@ -224,6 +240,12 @@ window.__ModuleLoader__.load({
       { key: 'raw', label: 'scopeRaw', hint: 'scopeRawHint', write: true },
       { key: 'inference', label: 'scopeInference', hint: 'scopeInferenceHint', write: false },
       { key: 'benchmark', label: 'scopeBenchmark', hint: 'scopeBenchmarkHint', write: true },
+    ]
+
+    const SCOPE_MODE_ROWS = [
+      { key: 'readonly', label: 'scopeReadonly', hint: 'scopeReadonlyHint' },
+      { key: 'daily', label: 'scopeDaily', hint: 'scopeDailyHint' },
+      { key: 'open', label: 'scopeOpen', hint: 'scopeOpenHint' },
     ]
 
     const RUNNING_STATES = new Set(['pending', 'queued', 'running'])
@@ -347,9 +369,11 @@ window.__ModuleLoader__.load({
     function metricText(row) {
       const parts = []
       if (typeof row.ttftMeanMs === 'number') parts.push(`TTFT ${Math.round(row.ttftMeanMs)}ms`)
-      if (typeof row.tpotMeanMs === 'number') parts.push(`TPOT ${row.tpotMeanMs.toFixed(1)}ms`)
+      if (typeof row.tpotMeanMs === 'number') parts.push(`time/output-token ${row.tpotMeanMs.toFixed(1)}ms`)
       if (typeof row.rpsMean === 'number') parts.push(`RPS ${row.rpsMean.toFixed(2)}`)
       if (typeof row.requestTotal === 'number') parts.push(`${row.requestSuccessful ?? '?'}/${row.requestTotal}`)
+      if (typeof row.requestIncomplete === 'number' && row.requestIncomplete > 0) parts.push(`incomplete ${row.requestIncomplete}`)
+      if (row.validitySufficient === false) parts.push('⚠ validity=false')
       return parts.join(' · ')
     }
 
@@ -498,6 +522,7 @@ window.__ModuleLoader__.load({
       const [baseUrl, setBaseUrl] = useState('')
       const [timeoutMs, setTimeoutMs] = useState('60000')
       const [organizationId, setOrganizationId] = useState('')
+      const [scopeMode, setScopeMode] = useState('daily')
       const [allowWrites, setAllowWrites] = useState(true)
       const [permissions, setPermissions] = useState(null)
       const [keyValue, setKeyValue] = useState('')
@@ -511,6 +536,7 @@ window.__ModuleLoader__.load({
           setBaseUrl(state.baseUrl ?? '')
           setTimeoutMs(String(state.config?.timeoutMs ?? 60000))
           setOrganizationId(state.config?.organizationId ?? '')
+          setScopeMode(state.config?.scopeMode ?? 'daily')
           setAllowWrites(state.config?.allowWrites !== false)
           setPermissions(state.config?.permissions ?? null)
           setInitialized(true)
@@ -542,6 +568,7 @@ window.__ModuleLoader__.load({
       const onSave = async () => {
         const patch = {
           baseUrl: baseUrl.trim().length === 0 ? null : baseUrl.trim(),
+          scopeMode,
           allowWrites,
           ...(permissions === null ? {} : { permissions }),
           timeoutMs: Number(timeoutMs),
@@ -627,46 +654,79 @@ window.__ModuleLoader__.load({
           ),
           h(
             'div',
-            { style: styles.checkRow },
-            h('input', {
-              id: 'gpustack-allow-writes',
-              type: 'checkbox',
-              checked: allowWrites,
-              onChange: (event) => setAllowWrites(event.target.checked),
-            }),
-            h('label', { htmlFor: 'gpustack-allow-writes', style: { fontSize: 13 } }, t('allowWrites')),
-          ),
-          h(
-            'div',
-            { style: { display: 'grid', gap: 10, paddingTop: 12, borderTop: `1px solid ${color.border}` } },
-            h('div', { style: { fontSize: 13, fontWeight: 600 } }, t('permissionsTitle')),
-            allowWrites ? null : h('div', { style: { ...styles.status, color: color.warn } }, t('masterOff')),
-            ...SCOPE_ROWS.map((row) =>
+            { style: { display: 'grid', gap: 8, paddingTop: 12, borderTop: `1px solid ${color.border}` } },
+            h('div', { style: { fontSize: 13, fontWeight: 600 } }, t('scopeTitle')),
+            ...SCOPE_MODE_ROWS.map((row) =>
               h(
-                'div',
+                'label',
                 {
                   key: row.key,
-                  style: {
-                    display: 'flex',
-                    gap: 8,
-                    alignItems: 'flex-start',
-                    opacity: row.write && !allowWrites ? 0.55 : 1,
-                  },
+                  style: { display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer' },
                 },
                 h('input', {
-                  id: `gpustack-perm-${row.key}`,
-                  type: 'checkbox',
-                  checked: permissions === null ? true : permissions[row.key] !== false,
-                  disabled: row.write && !allowWrites,
-                  onChange: (event) =>
-                    setPermissions((current) => ({ ...(current ?? {}), [row.key]: event.target.checked })),
+                  type: 'radio',
+                  name: 'gpustack-scope-mode',
+                  value: row.key,
+                  checked: scopeMode === row.key,
+                  onChange: () => setScopeMode(row.key),
                   style: { marginTop: 3 },
                 }),
                 h(
                   'div',
                   { style: { display: 'grid', gap: 2 } },
-                  h('label', { htmlFor: `gpustack-perm-${row.key}`, style: { fontSize: 13 } }, t(row.label)),
+                  h('span', { style: { fontSize: 13, fontWeight: scopeMode === row.key ? 600 : 400 } }, t(row.label)),
                   h('div', { style: { fontSize: 12, color: color.muted } }, t(row.hint)),
+                ),
+              ),
+            ),
+          ),
+          h(
+            'details',
+            null,
+            h('summary', { style: { cursor: 'pointer', color: color.muted, fontSize: 12 } }, t('scopeAdvanced')),
+            h(
+              'div',
+              { style: { display: 'grid', gap: 10, marginTop: 10 } },
+              h(
+                'div',
+                { style: styles.checkRow },
+                h('input', {
+                  id: 'gpustack-allow-writes',
+                  type: 'checkbox',
+                  checked: allowWrites,
+                  onChange: (event) => setAllowWrites(event.target.checked),
+                }),
+                h('label', { htmlFor: 'gpustack-allow-writes', style: { fontSize: 13 } }, t('allowWrites')),
+              ),
+              h('div', { style: { fontSize: 13, fontWeight: 600 } }, t('permissionsTitle')),
+              allowWrites ? null : h('div', { style: { ...styles.status, color: color.warn } }, t('masterOff')),
+              ...SCOPE_ROWS.map((row) =>
+                h(
+                  'div',
+                  {
+                    key: row.key,
+                    style: {
+                      display: 'flex',
+                      gap: 8,
+                      alignItems: 'flex-start',
+                      opacity: row.write && !allowWrites ? 0.55 : 1,
+                    },
+                  },
+                  h('input', {
+                    id: `gpustack-perm-${row.key}`,
+                    type: 'checkbox',
+                    checked: permissions === null ? true : permissions[row.key] !== false,
+                    disabled: row.write && !allowWrites,
+                    onChange: (event) =>
+                      setPermissions((current) => ({ ...(current ?? {}), [row.key]: event.target.checked })),
+                    style: { marginTop: 3 },
+                  }),
+                  h(
+                    'div',
+                    { style: { display: 'grid', gap: 2 } },
+                    h('label', { htmlFor: `gpustack-perm-${row.key}`, style: { fontSize: 13 } }, t(row.label)),
+                    h('div', { style: { fontSize: 12, color: color.muted } }, t(row.hint)),
+                  ),
                 ),
               ),
             ),

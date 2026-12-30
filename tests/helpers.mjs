@@ -5,12 +5,21 @@ import { apply } from '../index.js'
 
 export function mountPlugin(config) {
   const tools = new Map()
+  const skills = []
+  const guards = []
   const ctx = {
     tools: {
       register(definition) {
         if (tools.has(definition.name)) throw new Error(`duplicate tool: ${definition.name}`)
         tools.set(definition.name, definition)
         return () => tools.delete(definition.name)
+      },
+      guard(fn) {
+        guards.push(fn)
+        return () => {
+          const index = guards.indexOf(fn)
+          if (index >= 0) guards.splice(index, 1)
+        }
       },
     },
     effect(fn) {
@@ -19,9 +28,22 @@ export function mountPlugin(config) {
         if (typeof dispose === 'function') dispose()
       }
     },
+    skills: {
+      register(skill) {
+        skills.push(skill)
+        const dispose = () => {
+          const index = skills.indexOf(skill)
+          if (index >= 0) skills.splice(index, 1)
+        }
+        return dispose
+      },
+    },
+    inject(dependencies, callback) {
+      if (dependencies.includes('skills')) callback(ctx)
+    },
   }
   apply(ctx, config)
-  return { tools, ctx }
+  return { tools, ctx, skills, guards }
 }
 
 export async function call(tools, name, args = {}) {

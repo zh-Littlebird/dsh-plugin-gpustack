@@ -30,7 +30,11 @@ import { registerUsageTool } from './lib/tools/usage.js'
 import { registerBenchmarkTool } from './lib/tools/benchmark.js'
 import { registerRequestTool } from './lib/tools/raw.js'
 import { registerDomains } from './lib/tools/domains.js'
+import { registerModelPlanTools } from './lib/tools/model-tools.js'
 import { registerUiRoute } from './lib/ui-api.js'
+import { registerManualTool } from './lib/manual/tool.js'
+import { attachManualSkill } from './lib/manual/skill.js'
+import { createScopeGuard } from './lib/policy.js'
 
 export const name = 'gpustack'
 
@@ -87,6 +91,9 @@ export function apply(ctx, rawConfig) {
   registerUsageTool(ctx, deps)
   registerBenchmarkTool(ctx, deps)
   registerRequestTool(ctx, deps)
+  registerModelPlanTools(ctx, deps)
+  // Always available, no network: short catalog + on-demand operation cards.
+  registerManualTool(ctx, deps)
 
   // Capability-domain tools (one tool per domain, `action` enum inside). Large
   // or uncommon domains (GPU instances, cloud credentials, platform misc) stay
@@ -94,6 +101,12 @@ export function apply(ctx, rawConfig) {
   // plugin config under `tools`.
   const domains = registerDomains(ctx, deps, runtime.config.tools)
   debug(`domain tools: ${domains.join(', ')}`)
+
+  // Monotonic DSH guard: applies to typed tools, domain tools and the raw
+  // escape hatch alike; a later policy listener cannot turn a denial back on.
+  if (ctx.tools && typeof ctx.tools.guard === 'function') {
+    ctx.tools.guard(createScopeGuard(runtime.dataDir, runtime.config.scopeMode))
+  }
 
   // Loopback-only settings API used by the Web settings page and the plugin
   // row's configure page. It writes site.json / the credential store only;
@@ -105,6 +118,10 @@ export function apply(ctx, rawConfig) {
     debug,
     dataDir: runtime.dataDir,
   })
+
+  // Native DSH skill; the catalog carries only its name/description until the
+  // model loads it. The full manual and official references stay in-package.
+  attachManualSkill(ctx)
 
   // There are no sockets or timers to close; flush queued audit writes.
   if (typeof ctx.effect === 'function') {

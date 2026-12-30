@@ -204,7 +204,7 @@ assert.equal(isScopeAllowed(readOnly, 'inference'), true)
 // --- every registered tool uses the supported schema subset -----------------
 
 const { tools } = mountPlugin({ dataDir: 'schemas-only', baseUrl: '', secretsBackend: 'none' })
-assert.equal(tools.size, 20)
+assert.equal(tools.size, 26)
 for (const [name, definition] of tools) {
   assert.ok(name.startsWith('gpustack_'), `unexpected tool name: ${name}`)
   assert.ok(typeof definition.description === 'string' && definition.description.length > 20, `${name} description`)
@@ -222,7 +222,7 @@ const allOn = mountPlugin({
   secretsBackend: 'none',
   tools: { gpuInstances: true, cloud: true, admin: true },
 })
-assert.equal(allOn.tools.size, 23)
+assert.equal(allOn.tools.size, 29)
 for (const name of ['gpustack_gpu_instances', 'gpustack_cloud', 'gpustack_admin']) {
   assert.ok(allOn.tools.has(name), `${name} must be registerable`)
 }
@@ -241,7 +241,7 @@ const allOff = mountPlugin({
     access: false,
   },
 })
-assert.equal(allOff.tools.size, 13)
+assert.equal(allOff.tools.size, 19)
 
 assert.throws(() => mountPlugin({ dataDir: 'schemas-only', tools: { nosuch: true } }), /tools/)
 

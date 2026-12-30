@@ -4,3 +4,10 @@ dist-test/
 *.tgz
 *.log
 .DS_Store
+site.json
+credentials.json
+master.key
+*.key
+*.json.enc
+model-plans/
+.env*

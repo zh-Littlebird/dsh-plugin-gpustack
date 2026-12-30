@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-gpustack",
-  "version": "1.2.2",
+  "version": "1.4.1",
   "description": "GPUStack v2 集群工具：模型部署与生命周期、路由/缓存/后端/用户、Worker/GPU 盘点、实例日志、推理验收、用量统计、基准测试与通用 API 调用；API Key 留在模型之外。",
   "type": "module",
   "main": "index.js",
@@ -14,6 +14,7 @@
     "index.js",
     "client/**/*.js",
     "lib/**/*.js",
+    "manual/**/*",
     "scripts/*.mjs",
     "cordis.patch.yml",
     "locale/*.json",
@@ -31,8 +32,8 @@
     }
   },
   "engines": {
-    "node": ">=22.19.0",
-    "dsh": "^0.3.0-rc.2"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.4.0-rc.1"
   },
   "scripts": {
     "test": "node tests/run.mjs"
@@ -60,6 +61,6 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": ">=4.0.0 <5.0.0"
+    "@deepseek-ai/cordis": ">=4.3.0 <5.0.0"
   }
 }

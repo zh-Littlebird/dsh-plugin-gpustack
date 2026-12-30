@@ -287,7 +287,8 @@ export async function startMock() {
       return
     }
     if (path === '/v2/models/12' && req.method === 'DELETE') {
-      send(res, 200, {})
+      // Real GPUStack v2.3.1 returns a literal JSON null for a completed delete.
+      send(res, 200, null)
       return
     }
     if (path === '/v2/benchmark-profiles/default-config') {
@@ -492,6 +493,21 @@ export async function startMock() {
     }
     if (path === '/v2/model-routes/1' && req.method === 'DELETE') {
       send(res, 200, {})
+      return
+    }
+    if (path === '/v2/model-route-targets' && req.method === 'GET') {
+      const rows = [
+        { id: 5, route_id: 1, model_id: 12, weight: 100, state: 'active' },
+        { id: 6, route_id: 2, model_id: 13, weight: 100, state: 'active' },
+      ]
+      const routeId = url.searchParams.get('route_id')
+      const items = routeId === null ? rows : rows.filter((row) => String(row.route_id) === routeId)
+      send(res, 200, { items, pagination: pagination(items.length) })
+      return
+    }
+    if (path === '/v2/model-routes/1/add-targets' && req.method === 'POST') {
+      // Mirrors the real v2.3.1 replacement semantics; body is a bare array.
+      send(res, 200, { items: Array.isArray(body) ? body : [] })
       return
     }
     if (path === '/v2/inference-backends/list') {

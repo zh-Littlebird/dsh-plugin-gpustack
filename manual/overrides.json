@@ -1,0 +1,510 @@
+{
+  "_comment": "Curated GPUStack v2.3.1 operation guidance. OpenAPI facts/schema stay generated; effects and warnings are based on the pinned v2.3.1 official skill, official docs, and implementation checks. _workflows are task-level/tool-only paths that do not map to one endpoint.",
+  "POST /v2/models": {
+    "title": "部署模型",
+    "summary": "创建一个模型部署并交给调度器启动；需要权重来源、集群与后端配置。",
+    "keywords": ["部署", "新建模型", "deploy", "ModelCreate", "PD", "roles", "推理服务"],
+    "essentialParams": ["name", "source", "cluster_id", "backend", "backend_version", "backend_parameters", "image_name", "run_command", "replicas", "roles", "disaggregation", "enable_model_route", "gpu_selector", "gpu_type_selector", "worker_selector", "env"],
+    "confirm": "not-forced",
+    "impact": [
+      "创建模型并开始调度/下载/启动，会占用集群 GPU、拉取权重或镜像；成功后还需要等实例/角色真正 ready 才能用。",
+      "官方 skill：创建时必须发送 cluster_id（虽然 schema 标为可选）；模型名或路由名冲突返回 409；创建响应 state 常为 null，不能据此判成功。",
+      "模型启动失败或长期 pending 会留下模型/占用资源，需要日志定位或删除；不具备自动回滚。",
+      "这是写操作：调用前必须向用户确认集群、模型源、后端、资源/角色与预计冷启动时间。当前工具不强制 confirm。"
+    ],
+    "preconditions": ["确认模型名、权重来源、目标 cluster_id 与可用 worker/GPU；检查 backend/backend_version 与镜像匹配；先看 gpustack_backends 或评估接口，确认不会覆盖已有同名模型。"],
+    "success": ["读回模型 #id 与 role_status；所有目标角色 ready=desired、state=running，并完成一次真实推理（非仅 HTTP 200）。"],
+    "avoid": ["不要传给未确认的 local_path / 不存在镜像；不要漏 cluster_id；不要用 create 重试一个未查清的 409/超时创建。"],
+    "related": ["POST /v2/model-evaluations", "PUT /v2/models/{id}", "POST /v2/models/{id}/restart", "gpustack_model_wait"],
+    "official": [{
+      "label": "GPUStack model-management skill · deploy / gotchas",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/gotchas.md",
+      "quote": "Always send cluster_id on create. The create response has state: null; decide success from the model instances / role_status, not the create response."
+    }]
+  },
+  "PUT /v2/models/{id}": {
+    "title": "修改模型规格",
+    "summary": "更新模型配置（启动参数、env、镜像、副本、角色等），但不重启现有实例。",
+    "keywords": ["改参数", "更新模型", "调整", "max-num-seqs", "backend_parameters", "env", "镜像", "image", "replicas", "扩缩容", "roles"],
+    "essentialParams": ["name", "source", "cluster_id", "backend", "backend_parameters", "env", "image_name", "run_command", "replicas", "roles", "scaling_schedule", "gpu_selector", "gpu_type_selector", "worker_selector"],
+    "confirm": "not-forced",
+    "impact": [
+      "只保存期望配置，不重启现有实例；backend_parameters/env/image_name/run_command 等启动设置必须再执行 restart（或 stop/start）才会作用于运行实例。",
+      "官方 skill：PUT 的 name、source 等身份字段必须给；不要回放整份 GET（可能覆盖无关字段或重新启用 schedule）；scaling_schedule.enabled 时 replicas 由计划控制，发送 schedule 对象会整份替换。",
+      "保存后配置可能与运行实例不一致（stale）；若配置不合法，下一次 restart 可能失败/无法启动。",
+      "这是写操作；当前工具不强制 confirm。修改前保留旧规格快照，改后读回并规划重启窗口。"
+    ],
+    "preconditions": ["先 gpustack_models modelId=ID 读回完整当前规格与 roles；先核对目标实例/角色；修改环境与镜像时先保存 before 快照，并确认变更窗口。"],
+    "success": ["PUT 后读回目标字段符合预期；若需生效：执行 restart，然后等所有角色 ready=desired 并完成真实推理；不要只看到旧实例 running 就宣布生效。"],
+    "avoid": ["不要把 PUT 200 当新配置已生效；不要不重启就相信 env/镜像/启动参数变更；不要改 PD roles 时忽略 router 固定副本/配套参数。"],
+    "related": ["GET /v2/models/{id}", "POST /v2/models/{id}/restart", "gpustack_model_plan", "gpustack_model_apply_plan"],
+    "official": [{
+      "label": "GPUStack model-management skill · models",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md",
+      "quote": "Update. name and source are required. Fields left out are mostly kept, but distributed_inference_across_workers is recomputed unless sent. With scaling_schedule enabled, replicas follows the schedule. No PATCH. The model row lags; read the instances."
+    }]
+  },
+  "DELETE /v2/models/{id}": {
+    "title": "删除模型",
+    "summary": "永久删除模型及其实例、route targets，并可能删除自动创建的路由。",
+    "keywords": ["删除模型", "下线模型", "清理模型", "delete model"],
+    "confirm": "required",
+    "impact": [
+      "不可恢复：删除模型及所有实例、route targets；自动创建的路由可能在仍被其它 target 使用时保留，否则删除；单独创建的路由不会自动删除，可能留下空路由。",
+      "官方 skill：响应可能是 200 且 body=null，或带 roles 的模型返回 202 等待旧 workload 停止（deleted_at 保留直到完成）；GET 返回 404 且无实例才算真正完成。",
+      "删除前应预览受影响的实例和 route targets；若路由仍有其它 target 则把流量留在路由；共享路由的所有 target 都被删后应询问是否删路由。",
+      "历史坑：typed 删除曾因把 2xx null 响应误报为“非 JSON 错误”导致无审计和重试 404；现在先读回确认 404/无实例再判断。"
+    ],
+    "preconditions": ["先 GET 模型及所有页 route-targets，列清将失去的唯一 target、自动路由、仍存活的 caller；保存规格快照；确认是否需要先切流到其它模型。"],
+    "success": ["GET /v2/models/{id} 返回 404；按 model_id 列实例为空；受影响路由的 targets/ready 状态符合预期；必要时清理残留空路由。"],
+    "avoid": ["不要因为 200/null/非 JSON 或超时就直接重复 DELETE；不要删除共享路由而不确认其它 target；不要只删实例而以为模型删了。"],
+    "related": ["GET /v2/models/{id}", "GET /v2/model-route-targets", "gpustack_model_action", "gpustack_model_recover_restart"],
+    "official": [{
+      "label": "GPUStack model-management skill · deletion",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md",
+      "quote": "Removes instances and route targets, and the auto-created route unless other targets use it. Returns 200 with a null body, or 202 for a model with roles that still has instances, while its workloads stop; GET returns 404 when done."
+    }]
+  },
+  "POST /v2/models/{id}/restart": {
+    "title": "重启模型（整组重建）",
+    "summary": "按当前模型规格重建全部实例；不修改规格，不能只重启某个角色。",
+    "keywords": ["重启", "restart", "重建", "整组重启", "PD重启", "不可用", "冷启动"],
+    "confirm": "not-forced",
+    "impact": [
+      "替换模型的全部实例（PD 包括 prefill/decode/router），没有 role-only restart；期间可能无法服务，运行中 KV cache 丢失。",
+      "官方 skill：通常返回 202 completed:false + observe_url；drain 阶段旧 workload 仍在；轮询至 restarting_since 清空（失败时它可能不消失），并检查每个角色 ready=desired。约 15 分钟内再次 restart 会 409。",
+      "经验参考：PD 重启可能持续数分钟不可用（视镜像/缓存/配置而定）；重启后的首个请求可能明显偏慢；未预热前不能当稳态。",
+      "当前工具不强制 confirm；且 gpustack_model_action restart wait=false 的即时 state 可能是重启前旧值，必须用 gpustack_model_wait / 实例读回。"
+    ],
+    "preconditions": ["确认是否有必要重启；如果改的是新配置，确认所有规格已保存且无未完成 restart（409）；确认变更窗口、回滚快照与目标模型。"],
+    "success": ["restarting_since 清空；state=running；每个角色 desired==ready；所有实例为 running；单独一笔真实推理请求成功（不能只信 HTTP 200）。"],
+    "avoid": ["不要为了“刷新”而重启；不要依赖 wait=true 的 state=running；不要重复 POST 造成 409；启动失败时先读 state_message 与 previous 日志，不要盲目再重启。"],
+    "related": ["gpustack_model_wait", "GET /v2/model-instances", "gpustack_logs", "GET /v2/models/{id}"],
+    "official": [{
+      "label": "GPUStack model-management skill · restart",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/SKILL.md",
+      "quote": "Restart replaces every instance; there is no role-specific restart parameter. A 202 restart can still be waiting for old workloads to stop. 409 while previous restart is in flight. The model row can report running before all replicas are ready."
+    }]
+  },
+  "POST /v2/models/{id}/rollback": {
+    "title": "回滚模型到历史 revision",
+    "summary": "把模型配置恢复到指定 revision，并生成一个新的 revision 记录；不自动重启。",
+    "keywords": ["回滚", "rollback", "revision", "恢复旧配置"],
+    "essentialParams": ["target_revision"],
+    "confirm": "not-forced",
+    "impact": [
+      "恢复目标 revision 的规格并记录一个新 revision；不自动重启，运行实例保持旧启动设置；要真正生效需再 restart。",
+      "官方 skill：回滚保留 live identity/access；应先读目标 revision 与当前 diff，避免回滚掉之后人工安全修正；可用 rollback-preview 先看。",
+      "当前工具不强制 confirm；回滚也是写操作，需要用户确认。"
+    ],
+    "preconditions": ["先 GET revisions、查目标 revision 的完整配置，并用 rollback-preview 看差异；保存当前快照；确认窗口。"],
+    "success": ["读回模型配置与目标 revision 一致；按批准方式 restart 后角色健康，并重新跑基线请求。"],
+    "avoid": ["不要只 POST rollback 就认为运行实例已换配置；不要回滚到未核对 revision；不要把 revision 号当 row id。"],
+    "related": ["POST /v2/models/{id}/rollback-preview", "GET /v2/models/{id}/revisions", "POST /v2/models/{id}/restart", "gpustack_model_rollback"],
+    "official": [{
+      "label": "GPUStack model-management skill · revisions/rollback",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md",
+      "quote": "Rollback restores a chosen revision's configuration and records a new revision. It does not restart running instances; apply restored launch settings through an approved restart or stop/start, then check readiness."
+    }]
+  },
+  "POST /v2/model-routes/{id}/add-targets": {
+    "title": "替换路由目标列表（不是追加）",
+    "summary": "把该路由的 targets 替换为请求体中的完整列表；旧目标不出现在 body 里就会被删除。",
+    "keywords": ["路由", "加目标", "add-targets", "灰度", "权重", "替换", "切流", "target", "weight"],
+    "confirm": "required",
+    "impact": [
+      "⚠️ 这是替换整个目标列表，不是追加：body 是裸 JSON 数组；带已有 id 的 target 保留更新，不带 id 的新建，未列出的旧目标被删除（v2.3.1 官方 skill 原文：Replaces the whole set, like PUT）。",
+      "新目标初始 unavailable，待模型 running/active 才接流量；若新目标未 ready，可能立即出现 503/超时或把全部流量切到慢模型。",
+      "例如：本想给一个模型加少量权重做灰度，却只传 1 个新 target，原有 target 会被整体替换删除，结果可能变成 100% 切流并出现排队/超时；回滚时必须恢复原目标列表。",
+      "当前工具已要求 confirm=true；但仍必须在调用前读回全部 targets，显示保留/新增/移除/权重汇总并取得用户确认（confirm 只是回执，不是授权）。"
+    ],
+    "preconditions": ["先 GET /v2/model-route-targets?route_id=ID 分页读回全部现有 targets；要求保留的目标必须带它们的 id 原样进入 body；核对所有权重（全正或全 0）、模型是否 ready、回滚旧列表；确认用户批准的是最终完整列表。"],
+    "success": ["再次 GET route targets，核对目标集合/权重/状态；读路由 targets/ready_targets；用实际请求验证延迟与比例；不要只信响应里的新增条数。"],
+    "avoid": ["不要把它当 append/灰度；不要只传新增目标；不要用 weight=10 暗示 10%（权重按剩余权重比例，单目标=100%）；准备回滚旧目标列表。"],
+    "related": ["GET /v2/model-route-targets", "PUT /v2/model-route-targets/{id}", "DELETE /v2/model-route-targets/{id}", "GET /v2/model-routes/{id}", "PUT /v2/model-routes/{id}"],
+    "official": [{
+      "label": "GPUStack model-management skill v2.3.1 · routes",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md",
+      "quote": "POST /v2/model-routes/{id}/add-targets — Body is a bare JSON list of targets. Replaces the whole set, like PUT."
+    }]
+  },
+  "PUT /v2/model-routes/{id}": {
+    "title": "更新模型路由",
+    "summary": "修改路由名称/描述/访问策略，或用 targets 完整替换目标列表。",
+    "keywords": ["改路由", "路由目标", "targets", "替换目标", "update route"],
+    "confirm": "not-forced",
+    "impact": [
+      "带 targets 时会整表替换：带 id 保留、无 id 新建、未列出的旧目标删除；不带 targets 的字段更新保留现有目标。",
+      "可能改对外路由名、access policy 或目标集，立即影响调用方/流量；官方 skill 建议先读回全量 targets 并确认后读回。",
+      "当前工具不强制 confirm（非 D/S* 硬门）；写前仍需向用户确认。"
+    ],
+    "preconditions": ["GET 路由与全部 targets；先明确是改元数据还是替换 targets；若替换，列出所有保留目标 id 与权重并获得确认。"],
+    "success": ["GET 路由与 targets 读回，目标/访问策略/名称符合预期；实际路由请求可用。"],
+    "avoid": ["不要在有别 targets 时只传新目标；不要把路由名修改当无影响；不要未经确认改 access policy。"],
+    "related": ["POST /v2/model-routes/{id}/add-targets", "GET /v2/model-route-targets", "POST /v2/model-routes/{id}/access"],
+    "official": [{
+      "label": "GPUStack model-management skill · routes",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md",
+      "quote": "For a route change, read every page of its targets and keep the IDs of targets that should remain. Confirm the approved target list after the write, then check route availability."
+    }]
+  },
+  "DELETE /v2/model-routes/{id}": {
+    "title": "删除模型路由",
+    "summary": "删除一个对外模型路由；不会删除模型实例。",
+    "keywords": ["删除路由", "下线路由", "delete route"],
+    "confirm": "required",
+    "impact": ["经该路由的请求会立刻 404/失败；模型仍运行，可按模型重建/新路由；不可恢复。", "若该路由仍有流量，应先切走；官方 skill 特别指出单独创建的路由不会在删模型时自动删，会留下空路由（503），需按用户确认处理。"],
+    "preconditions": ["GET 路由 targets/access 与使用者；确认没有仍依赖它的客户端，或先建新路由并切换。"],
+    "success": ["路由列表/Get 返回 404；旧路由请求按预期失败或已改走新路由。"],
+    "avoid": ["不要在未切流时删线上路由；不要顺手删共享自动路由。"],
+    "related": ["GET /v2/model-routes", "GET /v2/model-routes/{id}", "DELETE /v2/models/{id}"]
+  },
+  "POST /v2/model-routes/{id}/access": {
+    "title": "修改路由访问授权",
+    "summary": "设置路由 access_policy 与允许的 principals 列表。",
+    "keywords": ["授权", "访问控制", "access", "principals", "acl"],
+    "confirm": "not-forced",
+    "impact": ["principals 是完整替换，不是追加（官方 skill）；未列出的既有授权会被移除，过大的列表会扩大模型暴露面。", "不需要重启模型，下一请求即按新策略鉴权；错误配置可能导致 401/403/404。"],
+    "preconditions": ["先 GET 路由 access 与调用方名单；列出保留/新增/移除的 principals 并确认。"],
+    "success": ["重新 GET access 与预期完全一致；用目标 callers 做允许/拒绝测试。"],
+    "avoid": ["不要用 access POST 做单条追加；不要把模型暴露给未确认的 principals。"],
+    "related": ["GET /v2/model-routes/{id}/access", "PUT /v2/model-routes/{id}"],
+    "official": [{"label": "GPUStack model-management skill · access", "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md", "quote": "principals replaces all grants."}]
+  },
+  "DELETE /v2/model-route-targets/{id}": {
+    "title": "移除单个路由目标",
+    "summary": "从路由移除一个 target；不是删除模型。",
+    "keywords": ["移除目标", "delete target", "删目标", "切流"],
+    "confirm": "required",
+    "impact": ["被删 target 不再接该路由流量；若它是唯一 active target，路由会 503。", "不删模型实例；权重/可用 target 变化会改变分流；不可恢复 target 配置（重建需重新指定模型/权重）。"],
+    "preconditions": ["先 GET targets 确认是 target id、不是 model id；检查其它 active targets 与权重；确认需要保留的目标。"],
+    "success": ["GET route targets 确认目标已移除、至少一个 active target 仍可用；实际路由请求成功。"],
+    "avoid": ["不要把它当“缩容模型”；不要删最后一个可用 target。"],
+    "related": ["POST /v2/model-routes/{id}/add-targets", "GET /v2/model-route-targets", "PUT /v2/model-route-targets/{id}"]
+  },
+  "POST /v2/model-evaluations": {
+    "title": "部署前模型评估（只读）",
+    "summary": "评估模型在目标集群/GPU 上的兼容性、调度与资源估算，不创建模型、不预留 GPU。",
+    "keywords": ["评估", "兼容性", "资源估算", "deploy preview", "model evaluation"],
+    "confirm": "none",
+    "impact": ["官方 skill 明确为只读 POST：不修改模型、不占容量、不预留 GPU。", "返回 compatible/scheduling_messages/resource estimates 等；评估通过不代表实际启动一定成功（镜像/权重大小/环境仍可能失败）。"],
+    "preconditions": ["准备与创建一致的 source/backend/cluster_id/角色规格；评估通过后再让用户确认部署。"],
+    "success": ["compatible=true 且关键 scheduling_messages 无阻断；把评估结果与后续真实部署健康分开记录。"],
+    "avoid": ["不要把评估当部署；不要因 compatible=true 跳过真实启动后的日志/推理验证。"],
+    "related": ["POST /v2/models", "GET /v2/clusters", "gpustack_inventory"]
+  },
+  "POST /v2/benchmarks": {
+    "title": "创建并启动 benchmark（压测）",
+    "summary": "按指定负载启动真实压测；会占用目标模型/路由 GPU 且异步产生结果。",
+    "keywords": ["压测", "benchmark", "A/B", "性能", "负载", "concurrency", "request_rate", "吞吐", "TTFT", "ITL"],
+    "confirm": "required",
+    "impact": [
+      "创建即启动真实压测：占用目标模型/路由的 GPU 与队列，可能严重影响线上延迟/吞吐；不能在繁忙生产路由上无预算压大流量。",
+      "是异步任务：create/200 只代表已入队；必须用 action=wait / get 收敛，确认完成、样本数和 validity，再解读性能。",
+      "load_type 决定轴：fixed_rate 时 request_rate=req/s；concurrency 时数值是并发流数，不能当 req/s。",
+      "stop 可能保留部分结果；删除 benchmark 会删记录不可恢复；当前 create/delete 需要 confirm=true，仍不等同于用户授权。"
+    ],
+    "preconditions": ["先明确目标模型/路由、负载（输入/输出长度、共享前缀、并发/rate、warmup/cooldown、seed、预算）；评估是否会影响生产；确认用户批准与停止条件。"],
+    "success": ["等 run completed；核对 sample counts、validity.sufficient 与成功/失败/未完成；不在不完整网格上选“最佳”；用结果文件与正确指标（TTFT、decode inter-token、chunk ITL）解读；需要时做真实推理验收。"],
+    "avoid": ["不要把 create 200 当结果；不要在没预算/未与用户确认时打生产；不要把 concurrency 写成 req/s；不要只看推荐 rate 忽略 incomplete。"],
+    "related": ["gpustack_benchmark.wait", "gpustack_benchmark.compare", "GET /v2/benchmarks/{id}/results", "PATCH /v2/benchmarks/{id}/state", "gpustack_chat"],
+    "official": [{
+      "label": "GPUStack model-management skill · benchmarks",
+      "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/SKILL.md",
+      "quote": "A benchmark must be started and observed to completion before it is evidence. Report the load axis accurately, verify sample counts and validity, and never treat the nominal recommended rate as a stable point when a point is incomplete."
+    }]
+  },
+  "PATCH /v2/benchmarks/{id}/state": {
+    "title": "停止/改变 benchmark 状态",
+    "summary": "把运行中的 benchmark 改为停止等目标状态；保留可能的部分结果。",
+    "keywords": ["停止压测", "stop benchmark"],
+    "essentialParams": ["state", "run_id"],
+    "confirm": "not-forced",
+    "impact": ["会停止实际压测负载并释放占用；已产生部分结果可保留，不能当完整评测。", "官方 skill：停止前确认，使用 run_id/expected state 防停错；stop 是 best-effort 且异步清理，之后仍需查 state/日志。"],
+    "preconditions": ["读回 benchmark #id、name、state、run_id；确认目标确实是运行中的那一次；确认用户要求停止。"],
+    "success": ["读回 state=stopped（或预期终态）；确认不再有负载/日志持续增长；记录截至停止的样本数。"],
+    "avoid": ["不要对已完成/别的 run 盲 PATCH；不要把 stopped 的部分结果拿去跟完整基线横向比较。"],
+    "related": ["POST /v2/benchmarks", "GET /v2/benchmarks/{id}", "GET /v2/benchmarks/{id}/results", "gpustack_benchmark"]
+  },
+  "DELETE /v2/benchmarks/{id}": {
+    "title": "删除 benchmark 记录",
+    "summary": "永久删除一条 benchmark 记录及其结果/日志。",
+    "keywords": ["删除压测", "清理 benchmark", "delete benchmark"],
+    "confirm": "required",
+    "impact": ["不可恢复：删除 benchmark 记录以及关联结果/日志；历史性能证据丢失。", "不能误删 baseline/对比组；当前工具要求 confirm=true，删除前仍应核对 benchmarkId+name。"],
+    "preconditions": ["确认 benchmarkId、name、状态；确认结果已归档或用户明确要清理。"],
+    "success": ["GET /v2/benchmarks/{id} 返回 404；结果列表不再有该 run。"],
+    "avoid": ["不要用批量/误 id 删除基线；不要在结果尚未采集前删除。"],
+    "related": ["GET /v2/benchmarks", "GET /v2/benchmarks/{id}", "gpustack_benchmark"]
+  },
+  "DELETE /v2/model-instances/{id}": {
+    "title": "删除单个模型实例（会被自动重建）",
+    "summary": "删除一个实例；平台会补一个实例来维持 replicas，不是缩容。",
+    "keywords": ["删除实例", "替换实例", "delete instance"],
+    "confirm": "required",
+    "impact": ["删除后平台会创建替换实例以保持 replicas；PD 返回 202 并在旧 workload 停止后替换；期间可能短时少一个副本/服务降级。", "官方 skill：这是换掉一个旧实例，不是永久缩掉副本；模型 stale 时返回 400，应先解决 stale/整组 restart。", "不删模型；删除最后一个？系统会尝试重建；不要用它来停止模型。"],
+    "preconditions": ["先读回实例 id、模型、state、worker 与 role；确认目标是旧实例且知道会重建；若目标只是缩容，请改模型 replicas/roles instead。"],
+    "success": ["等替换实例 running、角色 ready=desired；旧实例不再；真实请求健康。"],
+    "avoid": ["不要用删实例做缩容/停模型；不要在模型 stale 时反复删；不要删 PD 的 router/关键唯一角色当维修。"],
+    "related": ["GET /v2/model-instances", "POST /v2/models/{id}/restart", "PUT /v2/models/{id}"],
+    "official": [{"label": "GPUStack model-management skill · instances", "url": "https://github.com/gpustack/gpustack/blob/00a18479434a120974f29930171e77f82e1d99f2/skills/gpustack-model-management/references/api.md", "quote": "DELETE /v2/model-instances/{id}: A replacement is created to keep replicas. 202 for roles; 400 if model is stale; restart the model instead."}]
+  },
+  "POST /v2/api-keys": {
+    "title": "创建 API Key",
+    "summary": "创建一个 GPUStack API Key，并设置 scope、可用模型、过期时间。",
+    "keywords": ["API Key", "创建密钥", "scope", "allowed_model_names", "token"],
+    "confirm": "not-forced",
+    "impact": ["创建后 API Key 立即生效；scope=management 可改平台，inference 仅推理；allowed_model_names 限制可调用模型。", "官方 skill：Key 明文只在创建响应返回一次，必须让用户安全保存，绝不贴回对话/日志/审计；丢失只能重建。", "创建后该 Key 即可被用于操作，应确认目标 scope 最小权限。"],
+    "preconditions": ["确认名称、scope 与 allowed_model_names；不要把 management scope 发给只需推理的客户端。"],
+    "success": ["读回 Key 元数据（id/name/scope/allowed_models），确认明文已经本机交付且未进入 messages；测试该 key 的权限边界。"],
+    "avoid": ["不要把明文 Key 返回给用户聊天；不要创建无过期/全权限 key 用于长期自动化。"],
+    "related": ["GET /v2/api-keys", "DELETE /v2/api-keys/{id}", "GET /v1/models"]
+  },
+  "POST /v2/model-routes": {
+    "title": "创建模型路由",
+    "summary": "创建一个对外模型路由并指定初始 targets/access policy。",
+    "keywords": ["新建路由", "create route", "对外名称"],
+    "confirm": "not-forced",
+    "impact": ["创建对外路由；不会启动/停止模型。targets 初始可能 unavailable，待模型 running 才接流量；路由名会进入 /v1 调用。", "错误 targets/权重可能导致 503/无可用目标；可按 add-targets/update 修复，或删除。"],
+    "preconditions": ["先读目标模型/路由名称冲突与现有路由风格；确认 targets 与权重、分组/访问策略。"],
+    "success": ["GET 新路由与 targets；等 target active，做一次真实推理；确认名称可被 /v1 调用。"],
+    "avoid": ["不要重复建同名路由；不要把 target 状态 unavailable 误认为路由已可用。"],
+    "related": ["GET /v2/model-routes", "POST /v2/model-routes/{id}/add-targets", "PUT /v2/model-routes/{id}/access"]
+  },
+  "GET /v2/model-instances/{id}/logs": {
+    "title": "读取模型实例日志",
+    "summary": "读取容器当前/上一轮日志，可选 tail/previous 等参数。",
+    "keywords": ["日志", "排错", "logs", "previous", "tail", "启动失败"],
+    "confirm": "none",
+    "impact": ["只读日志正文；不修改实例、不重启。", "返回日志可能很大、被 tail 截断或插件输出上限截断；current/previous 要区分。", "不要把单条 ERROR 当根因；需结合 state/restarting_since/logs 前后文。"],
+    "preconditions": ["确认 instanceId 属于目标 model 的哪个角色/代际；启动失败先取 previous（上一次运行）与当前日志并核对 state_message。"],
+    "success": ["拿到目标代际日志，看到明确失败根因或 state_message 解释；如果日志为空/截断，改小 tail、过滤关键字或换 previous，而非猜。"],
+    "avoid": ["不要将日志中 token/内网地址贴出；不要在未确认代际前把旧日志当当前原因。"],
+    "related": ["GET /v2/model-instances/{id}", "gpustack_logs", "gpustack_model_wait", "gpustack_wait_model"]
+  },
+  "_workflows": [
+    {
+      "id": "gpustack_model_plan",
+      "kind": "workflow",
+      "title": "生成模型变更计划（只读 + 本地加密快照）",
+      "summary": "计算某模型补丁的差异、保存变更前加密快照，返回 planId；不修改 GPUStack。",
+      "risk": "read",
+      "riskLabel": "只读（本地会产生计划快照）",
+      "keywords": ["计划", "plan", "diff", "快照", "变更前", "安全改配"],
+      "params": [
+        {"name": "modelId", "type": "integer", "required": true, "description": "目标模型 ID；先读回 id+name。"},
+        {"name": "patch", "type": "object", "required": true, "description": "要改的 ModelUpdate 字段，如 {\"backend_parameters\":[...],\"env\":{...}}；不要包含拓扑/未知字段。"},
+        {"name": "options", "type": "object", "required": false, "description": "{\"autoRollback\":true,\"timeoutSec\":900,\"intervalSec\":5}；默认失败自动回滚一次，等待上限 900 秒。"}
+      ],
+      "impact": ["只读远端模型并写本机加密 plan 快照；不修改模型，也不重启。", "plan 的 diff 用于确认；注意当前展示可能把长值截断（汇总视图），完整变更应以读回/计划数据核对。", "计划会过期：apply 前需重新核对模型 updated_at/规格，发现 stale 会拒绝。"],
+      "confirmGate": "none",
+      "requiresUserApproval": false,
+      "calls": [{"tool": "gpustack_model_plan", "args": {"modelId": "<id>", "patch": {"backend_parameters": ["<新值>"]}}}, {"tool": "gpustack_model_plan", "args": {"action": "list"}}],
+      "aliases": ["model_plan", "plan", "gpustack_model_plan"],
+      "preconditions": ["先 gpustack_models modelId 读回 ID/name/完整规格；确认本轮允许改的 lever；准备 before 快照。"],
+      "success": ["拿到 planId、changedFields/changedRoles、restartRequired、rebuildScope；核对 diff 的完整目标值；将计划与用户确认。"],
+      "avoid": ["不要拿 plan 当已执行；不要跳过 apply 直接调用 update_model 后声称事务保护；不要把长 diff 截断当成只有那点变化。"],
+      "related": ["gpustack_model_apply_plan", "gpustack_model_rollback", "gpustack_update_model", "gpustack_model_wait"],
+      "official": [],
+      "provenance": {"contract": "gpustack_model_plan schema/tool", "impact": "implementation read-back"},
+      "impactSource": "implementation"
+    },
+    {
+      "id": "gpustack_model_apply_plan",
+      "kind": "workflow",
+      "title": "应用模型变更计划",
+      "summary": "核对 plan 后 PUT 模型规格、必要时整组 restart、等待角色健康并读回；失败自动回滚一次。",
+      "risk": "high",
+      "riskLabel": "高影响写（可能整组重启）",
+      "keywords": ["apply", "执行计划", "应用计划", "事务", "回滚", "全部重启"],
+      "params": [
+        {"name": "planId", "type": "string", "required": true, "description": "gpustack_model_plan 返回的 planId（mp-...）；不要手填。"},
+        {"name": "confirm", "type": "boolean", "required": true, "description": "必须为 true；只是执行确认，仍需用户批准影响。"},
+        {"name": "timeoutSec", "type": "integer", "required": false, "description": "等待新实例健康的上限秒数，默认取 plan.options（900）。"},
+        {"name": "intervalSec", "type": "integer", "required": false, "description": "健康轮询间隔秒数，默认 5。"}
+      ],
+      "impact": ["会 PUT 模型规格；如 rebuildScope=full_group，会重启 prefill/decode/router 全部角色，可能持续数分钟不可用并丢失 KV cache（耗时视配置/diff 而定）。", "apply 会核对 plan 的规格未漂移；失败按 plan 自动回滚一次并等待，仍失败进入 NEEDS_RECOVERY；不会无限重试。", "当前 GPUStack API 没有 role-only 重建，PD 也只能整组；任何改单角色参数都按整组影响批准用户。"],
+      "confirmGate": "required",
+      "requiresUserApproval": true,
+      "calls": [{"tool": "gpustack_model_apply_plan", "args": {"planId": "<mp-...>", "confirm": true}}],
+      "aliases": ["apply_plan", "gpustack_model_apply_plan"],
+      "preconditions": ["核对 plan diff、affectedRoles、restartRequired、rebuildScope 与快照指纹；如模型在 plan 后变更需重新生成；确认用户批准具体影响。"],
+      "success": ["status=VERIFIED；读回模型 GET 一致、各角色 ready=desired；真实推理通过；记录 planId、before/after 快照与耗时。"],
+      "avoid": ["不要在 plan 过期/规格漂移后复用 planId；不要以为只改 decode 就只重启 decode；不要把 apply 失败自动回滚当保证成功（仍可能 NEEDS_RECOVERY）。"],
+      "related": ["gpustack_model_plan", "gpustack_model_wait", "gpustack_model_rollback", "gpustack_logs"],
+      "official": [],
+      "provenance": {"contract": "gpustack_model_apply_plan schema/state machine", "impact": "implementation"},
+      "impactSource": "implementation"
+    },
+    {
+      "id": "gpustack_model_wait",
+      "kind": "workflow",
+      "title": "等待模型角色健康",
+      "summary": "等待全部实例或指定角色健康：state=running、restarting_since 清空、role_status desired==ready、实例 running；超时可续等。",
+      "risk": "read",
+      "riskLabel": "只读（轮询状态）",
+      "keywords": ["等待", "healthy", "就绪", "role_status", "PD", "超时", "ready"],
+      "params": [
+        {"name": "modelId", "type": "integer", "required": true, "description": "模型 ID。"},
+        {"name": "targetRoles", "type": "array", "required": false, "description": "要检查的角色名（如 prefill/decode/router）；省略=全部。"},
+        {"name": "timeoutSec", "type": "integer", "required": false, "description": "最长等待秒数，默认 300，范围 5–3600。"},
+        {"name": "intervalSec", "type": "integer", "required": false, "description": "轮询间隔秒数，默认 5，范围 1–60。"}
+      ],
+      "impact": ["只读轮询，不修改模型/不重启；超时不是错误，可继续 wait。", "比旧 gpustack_wait_model 严格：它检查全部角色/实例健康与代际；但需要先确认实例列表非空/读取成功，失败时不要口头保证健康（实现里空列表曾可能被误判）。", "PD 重启可能持续数分钟，默认 300 秒等待可能不够；超时后先看 logs/state 再续等。"],
+      "confirmGate": "none",
+      "requiresUserApproval": false,
+      "calls": [{"tool": "gpustack_model_wait", "args": {"modelId": "<id>"}}],
+      "aliases": ["model_wait", "等待健康", "wait healthy", "gpustack_model_wait"],
+      "preconditions": ["读回模型与角色当前状态；确认是否有进行中的 restart；区分 waiting 与 stopped。"],
+      "success": ["返回 healthy=true、readyInstances 与各 role ready==desired、restartingSince=null；随后另发一笔真实推理确认（不是只信状态）。"],
+      "avoid": ["不要用旧 wait_model 的 state=running 代替角色健康；不要超时后无脑再等——先看 logs/state_message。"],
+      "related": ["gpustack_wait_model", "gpustack_models", "gpustack_logs", "gpustack_model_apply_plan"],
+      "official": [],
+      "provenance": {"contract": "gpustack_model_wait schema", "impact": "implementation"},
+      "impactSource": "implementation"
+    },
+    {
+      "id": "gpustack_wait_model",
+      "kind": "workflow",
+      "title": "等待模型进入 state=running/error（旧接口，易误判就绪）",
+      "summary": "轮询模型主状态，超时自动附日志诊断；仅以 state=running/error 为终态，不保证 role ready。",
+      "risk": "read",
+      "riskLabel": "只读（轮询状态）",
+      "keywords": ["等待", "legacy", "wait_model", "running", "timedOut", "诊断"],
+      "params": [
+        {"name": "modelId", "type": "integer", "required": true, "description": "模型 ID。"},
+        {"name": "timeoutSec", "type": "integer", "required": false, "description": "最长等待秒数，默认 300，范围 5–3600。"},
+        {"name": "intervalSec", "type": "integer", "required": false, "description": "轮询间隔秒数，默认 5，范围 1–60。"}
+      ],
+      "impact": ["只读轮询；超时≠失败，返回 timedOut 可重试。", "仅以 state=running 终止：可能出现 state=running 但只有部分角色/副本 ready 的提前返回；PD 有角色时不能据此宣布就绪。", "到 error/失败实例/超时会拉日志并给 topError；适合启动失败初筛，不替代 gpustack_model_wait。"],
+      "confirmGate": "none",
+      "requiresUserApproval": false,
+      "calls": [{"tool": "gpustack_wait_model", "args": {"modelId": "<id>"}}],
+      "aliases": ["wait_model", "旧等待", "gpustack_wait_model"],
+      "preconditions": ["优先考虑 gpustack_model_wait；读模型 state/role_status。"],
+      "success": ["看到 timedOut=false 且 state=running；仍需 gpustack_model_wait 确认角色 ready=desired + 实际推理。"],
+      "avoid": ["不要因为在 running 就宣称所有角色健康；不要无视 ready_replicas/desired 差异。"],
+      "related": ["gpustack_model_wait", "gpustack_logs", "gpustack_model_plan"],
+      "official": [],
+      "provenance": {"contract": "gpustack_wait_model schema", "impact": "implementation"},
+      "impactSource": "implementation"
+    },
+    {
+      "id": "gpustack_logs",
+      "kind": "workflow",
+      "title": "按条件读取/过滤模型实例日志",
+      "summary": "gpustack_logs 支持 modelId/instanceId、tail/previous、pattern/level/since/until/lastN/context/maxChars，并在返回中附 errorSummary。",
+      "risk": "read",
+      "riskLabel": "只读（可能很大）",
+      "keywords": ["日志", "过滤", "pattern", "grep", "previous", "tail", "errorSummary", "排错"],
+      "params": [
+        {"name": "instanceId", "type": "integer", "required": false, "description": "指定实例；不传则按 modelId 解析（优先 running），跨角色/多代际必须传实例 ID。"},
+        {"name": "modelId", "type": "integer", "required": false, "description": "按模型找实例；多实例会提示候选，需用 instanceId 精确。"},
+        {"name": "previous", "type": "boolean", "required": false, "description": "读取上一次重启前日志；启动失败先看 previous + current。"},
+        {"name": "tail", "type": "integer", "required": false, "default": 200, "description": "初始读取末尾行数；-1 不限（危险）。"},
+        {"name": "pattern", "type": "string", "required": false, "description": "正则过滤（或在 literal=true 时作字面量）。"},
+        {"name": "level", "type": "string", "enum": ["ERROR", "WARN"], "required": false, "description": "仅错误/警告。"},
+        {"name": "since/until", "type": "string", "required": false, "description": "按行内时间过滤（可解析时）。"},
+        {"name": "lastN", "type": "integer", "required": false, "description": "只保留最后 N 条匹配。"},
+        {"name": "context", "type": "integer", "required": false, "default": 1, "description": "每匹配附带前后行（0–20）。"},
+        {"name": "maxMatches", "type": "integer", "required": false, "description": "最多显示匹配数。"},
+        {"name": "maxChars", "type": "integer", "required": false, "description": "输出字符上限；超限会截断（历史上 tail 截断只保头部，可能丢最新行）。"}
+      ],
+      "impact": ["只读日志文本；不改实例/模型。", "日志可能很大；过滤只在已读 tail 内，默认 tail 可能漏早期错误；maxChars 截断从头部切会丢最新行。", "errorSummary 曾把 INFO 的 Available KV cache memory 误报为 KV 不足；看到摘要仍需核对原文与上下文。"],
+      "confirmGate": "none",
+      "requiresUserApproval": false,
+      "calls": [{"tool": "gpustack_logs", "args": {"instanceId": "<id>", "tail": 200, "pattern": "ERROR|Traceback|OOM|KV", "lastN": 30}}],
+      "aliases": ["logs", "日志过滤", "errorSummary", "gpustack_logs"],
+      "preconditions": ["确认 model/instance 角色与代际；启动失败先读 state_message、previous 与当前日志；必要时用小 tail + pattern。"],
+      "success": ["拿到当前代际日志、关键错误行与上下文；必要时用更小时间/关键字复读；结合 state/事件验证根因。"],
+      "avoid": ["不要用 maxChars 60k 无筛选地拉巨量日志；不要把 INFO 容量行当 OOM；不要把所有日志整段贴进报告。"],
+      "related": ["GET /v2/model-instances/{id}/logs", "gpustack_model_wait", "gpustack_wait_model", "gpustack_logs"],
+      "official": [],
+      "provenance": {"contract": "gpustack_logs schema", "impact": "implementation"},
+      "impactSource": "implementation"
+    },
+    {
+      "id": "gpustack_benchmark.report",
+      "kind": "workflow",
+      "title": "等待并解读 benchmark（wait/get/results/metrics/compare）",
+      "summary": "压测是异步任务：wait 到终态，先看 validity/完成数，再看 TTFT/inter-token/chunk ITL 与正确负载单位。",
+      "risk": "read",
+      "riskLabel": "只读（读取/等待压测结果）",
+      "keywords": ["benchmark", "压测", "wait", "results", "metrics", "compare", "validity", "incomplete", "TTFT", "ITL"],
+      "params": [
+        {"name": "action", "type": "string", "required": true, "description": "wait / get / results / metrics / logs / compare / profiles / list。"},
+        {"name": "benchmarkId", "type": "integer", "required": false, "description": "具体压测 ID（get/wait/results/metrics/logs 用）。"},
+        {"name": "timeoutSec", "type": "integer", "required": false, "description": "wait：最长等待秒数。"},
+        {"name": "view", "type": "string", "required": false, "description": "compact（默认）/full；results/metrics 按 view 返回。"}
+      ],
+      "impact": ["wait/get/results/metrics/logs/compare/profile 是只读；不会启动/停止压测。", "wait 到终态不等于有效：必须检查 validity.sufficient、successful/incomplete/errored 实际数量与样本量；不完整网格不能选最佳点。", "load_type=concurrency 时数值是并发流数，不是 req/s；results/report 的单位应与负载类型一致。", "历史版本曾出现 metrics 只返回空壳、没有指标的情况；若无数据改 action=results 或看完整 GET。"],
+      "confirmGate": "none",
+      "requiresUserApproval": false,
+      "calls": [{"tool": "gpustack_benchmark", "args": {"action": "wait", "benchmarkId": "<id>"}}, {"tool": "gpustack_benchmark", "args": {"action": "results", "benchmarkId": "<id>"}}],
+      "aliases": ["benchmark wait", "benchmark results", "压测结果", "compare"],
+      "preconditions": ["创建时记录 benchmarkId 与 dataset/seed/profile；进入解读前确认运行终态。"],
+      "success": ["完成数/错误数/incomplete 清楚；指标来自同一负载和测量口径；报告带 benchmarkId、配置快照与原始数据路径。"],
+      "avoid": ["不要把平台 recommended 当最佳；不要把 incomplete=0 但 validity false 当稳定；不要用错误单位横比；不要把 metrics 空结果当无性能。"],
+      "related": ["POST /v2/benchmarks", "PATCH /v2/benchmarks/{id}/state", "gpustack_benchmark"],
+      "official": [],
+      "provenance": {"contract": "gpustack_benchmark actions", "impact": "implementation"},
+      "impactSource": "implementation"
+    },
+    {
+      "id": "gpustack_config.set",
+      "kind": "workflow",
+      "title": "写入 GPUStack 集群地址（信任锚）",
+      "summary": "修改本机 site.json 的 baseUrl；不发远端请求，但改变后续所有请求与 API Key 的去向。",
+      "risk": "high",
+      "riskLabel": "高影响写（本机信任配置）",
+      "keywords": ["切换集群", "baseUrl", "配置", "trust", "改站点"],
+      "params": [
+        {"name": "action", "type": "string", "required": true, "enum": ["show", "set"], "description": "show 读取；set 写入 site.json。"},
+        {"name": "baseUrl", "type": "string", "required": false, "description": "集群根地址；action=set 时必填。不要带 /v1 /v2 /docs。"}
+      ],
+      "impact": ["改本机 baseUrl，不修改远端；后续请求和已保存的 GPUStack API Key 会发往新地址。当前无 confirm/审计，模型不应自行切换。"],
+      "confirmGate": "not-forced",
+      "requiresUserApproval": true,
+      "calls": [{"tool": "gpustack_config", "args": {"action": "show"}}, {"tool": "gpustack_config", "args": {"action": "set", "baseUrl": "http://<host>:<port>"}}],
+      "aliases": ["config", "切换 GPUStack", "site baseUrl"],
+      "preconditions": ["先 action=show 查看当前 baseUrl 与来源；优先让用户在设置页/CLI 更改；新集群的凭据独立配置。"],
+      "success": ["show 显示新 baseUrl；gpustack_test 确认连接、版本、管理/推理接口及身份正确；旧 key 不会误发到新地址。"],
+      "avoid": ["不要在未告知用户/未清空旧凭据时改 baseUrl；不要用来绕过环境变量/组织隔离。"],
+      "related": ["gpustack_config", "gpustack_test"],
+      "official": [],
+      "provenance": {"contract": "gpustack_config schema", "impact": "implementation + code audit"},
+      "impactSource": "implementation + code audit"
+    },
+    {
+      "id": "gpustack_request.project",
+      "kind": "workflow",
+      "title": "用 gpustack_request 调长尾端点 / 字段投影",
+      "summary": "gpustack_request 可调任意同源 GPUStack 端点；fields/omit/summaryOnly 控制投影，但对字符串形态和缺失路径有坑。",
+      "risk": "read",
+      "riskLabel": "通用入口（写请求按 confirm/权限）",
+      "keywords": ["raw", "request", "fields", "omit", "summarize", "长尾接口", "openapi"],
+      "params": [
+        {"name": "api", "type": "string", "required": false, "enum": ["auto", "management", "inference", "public"], "description": "auto 按路径判断；通常不建议显式覆盖成 inference 去调 /v2。"},
+        {"name": "method", "type": "string", "required": false, "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"], "description": "HTTP 方法；默认 GET。"},
+        {"name": "path", "type": "string", "required": true, "description": "集群内绝对路径，只允许同源；不要带 query/hash。"},
+        {"name": "query", "type": "object", "required": false, "description": "查询参数对象；不要拼进 path。"},
+        {"name": "body", "type": "object|array", "required": false, "description": "JSON 请求体；管理写需确认。"},
+        {"name": "fields/omit", "type": "array|string", "required": false, "description": "点号路径投影；推荐用真实数组；逗号分隔也可。不要传带方括号的 JSON 字符串（旧版会静默失效）。"},
+        {"name": "summaryOnly", "type": "boolean", "required": false, "description": "仅返回顶层摘要字段。"},
+        {"name": "confirm", "type": "boolean", "required": false, "description": "管理接口写必须 true；不等同用户批准。"}
+      ],
+      "impact": ["读请求不改状态；写请求会改变平台资源，须按最终规范化路径判断权限和 confirm。", "fields/omit 不命中的旧实现会静默返回空数据；投影结果中缺少目标字段时不要当成“资源不存在”。", "超时/截断/非 JSON 不等于请求未发送；写前先对账，不能盲重试。"],
+      "confirmGate": "depends",
+      "requiresUserApproval": true,
+      "calls": [{"tool": "gpustack_request", "args": {"container": "GET", "path": "/openapi.json"}}],
+      "aliases": ["gpustack_request", "raw", "fields", "omit", "openapi"],
+      "preconditions": ["先用 search 找 operation；确有必要才用 raw。写前读回目标、核对最终 HTTP 方法与影响；不要用 api 标签绕过写权限。"],
+      "success": ["响应状态/数据与目标字段匹配；写操作读回确认；投影“无数据”要区分真空列表与路径未命中。"],
+      "avoid": ["不要绕过 typed 校验/权限；不要在 path 中带查询串；不要把 fields 当字符串数组/误用 items[..] 未知语法；不要重试未知结果的写。"],
+      "related": ["gpustack_manual", "GET /openapi.json", "gpustack_models"],
+      "official": [],
+      "provenance": {"contract": "gpustack_request schema", "impact": "implementation"},
+      "impactSource": "implementation"
+    }
+  ]
+}
